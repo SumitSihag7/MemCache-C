@@ -118,16 +118,28 @@ void insertInMap(HashMap *map, const char *key, char *value)
     else
     {
         Node *ptr = ((map))->table[hashIndex];
-        while (ptr->next != NULL)
+        while (1)
         {
             if (strcmp(ptr->key, key) == 0)
             {
                 pthread_mutex_lock(&map->stats_lock);
                 map->totalValueCharacterSize = (map->totalValueCharacterSize - (strlen(ptr->value)) * sizeof(char)) + (strlen(value) * sizeof(char));
                 pthread_mutex_unlock(&map->stats_lock);
-                ptr->value = value;
+                
+                free(ptr->value); // Free the old value to prevent memory leak
+                ptr->value = strdup(value); // Safely duplicate the new value
+                
+                // We didn't end up needing the newNode we allocated at the top, so free it!
+                free(newNode->key);
+                free(newNode->value);
+                free(newNode);
+                
                 pthread_mutex_unlock(&map->locks[hashIndex]);
                 return;
+            }
+            
+            if (ptr->next == NULL) {
+                break; // Reached the end of the chain, key not found
             }
             ptr = ptr->next;
         }
@@ -156,45 +168,40 @@ void deleteInHashMap(HashMap *map, char *key)
     
     pthread_mutex_lock(&map->locks[hashIndex]);
     
-    Node *pointer = map->table[hashIndex];
-    if (pointer != NULL)
-    {
-        Node *ptr = map->table[hashIndex];
+    Node *curr = map->table[hashIndex];
+    Node *prev = NULL;
 
-        if (ptr->next == NULL)
+    while (curr != NULL)
+    {
+        if (strcmp(curr->key, key) == 0)
         {
+            // Update stats
             pthread_mutex_lock(&map->stats_lock);
             map->totalNodes = map->totalNodes - 1;
-            map->totalKeyCharacterSize = map->totalKeyCharacterSize - strlen(map->table[hashIndex]->key);
-            map->totalValueCharacterSize = map->totalValueCharacterSize - strlen(map->table[hashIndex]->value);
+            map->totalKeyCharacterSize = map->totalKeyCharacterSize - strlen(curr->key);
+            map->totalValueCharacterSize = map->totalValueCharacterSize - strlen(curr->value);
             pthread_mutex_unlock(&map->stats_lock);
-            
-            map->table[hashIndex] = NULL;
-        }
-        else
-        {
-            Node *prev = map->table[hashIndex];
-            ptr = ptr->next;
-            while (ptr != NULL)
+
+            // Unlink the node
+            if (prev == NULL)
             {
-
-                if (strcmp(ptr->key, key) == 0)
-                {
-                    // printf("ptr data %s \n",ptr->key);
-                    pthread_mutex_lock(&map->stats_lock);
-                    map->totalNodes = map->totalNodes - 1;
-                    map->totalKeyCharacterSize = map->totalKeyCharacterSize - strlen(ptr->key);
-                    map->totalValueCharacterSize = map->totalValueCharacterSize - strlen(ptr->value);
-                    pthread_mutex_unlock(&map->stats_lock);
-
-                    prev->next = ptr->next;
-                    free(ptr);
-                }
-
-                ptr = ptr->next;
-                prev = prev->next;
+                map->table[hashIndex] = curr->next; // Deleting the head node
             }
+            else
+            {
+                prev->next = curr->next; // Deleting a middle or tail node
+            }
+
+            // Free the memory to prevent leaks
+            free(curr->key);
+            free(curr->value);
+            free(curr);
+
+            break; // Exit the loop after successful deletion
         }
+        
+        prev = curr;
+        curr = curr->next;
     }
     
     pthread_mutex_unlock(&map->locks[hashIndex]);
@@ -248,36 +255,26 @@ char *searchInMap(HashMap *map, const char *key)
     
     pthread_mutex_lock(&map->locks[hashIndex]);
     
-    Node *ptr = ((map))->table[hashIndex];
-    char *data;
-    if (ptr == NULL)
+    Node *curr = map->table[hashIndex];
+    char *data = NULL;
+    
+    while (curr != NULL)
     {
-        pthread_mutex_unlock(&map->locks[hashIndex]);
-        return "-1";
-    }
-    if (ptr->next == NULL)
-    {
-        data = malloc(sizeof(char) * strlen(ptr->value));
-        strcpy(data, ptr->value);
-        pthread_mutex_unlock(&map->locks[hashIndex]);
-        return data;
-    }
-    ptr = ptr->next;
-    while (ptr != NULL)
-    {
-        if (strcmp(ptr->key, key) == 0)
+        if (strcmp(curr->key, key) == 0)
         {
-            data = malloc(sizeof(char) * strlen(ptr->value));
-            strcpy(data, ptr->value);
-            pthread_mutex_unlock(&map->locks[hashIndex]);
-            return data;
+            data = strdup(curr->value); // strdup perfectly allocates exactly strlen + 1 bytes safely
+            break;
         }
-
-        ptr = ptr->next;
+        curr = curr->next;
     }
 
     pthread_mutex_unlock(&map->locks[hashIndex]);
-    return "-1";
+    
+    if (data == NULL) {
+        data = strdup("-1"); // Return "-1" as heap memory so caller can safely call free() unconditionally
+    }
+    
+    return data;
 }
 
 char *allStringToJson(HashMap *map)
@@ -285,34 +282,50 @@ char *allStringToJson(HashMap *map)
     char ***AllData = getALLStringMapKeys(map);
     char **keyData = AllData[0];
     char **valueData = AllData[1];
-    // printf("\n\n\n");
     int size = (map)->totalNodes;
-    char *jsonResponse = (char *)malloc((map->totalKeyCharacterSize + map->totalValueCharacterSize) + (100 * map->totalNodes));
+    
+    // Calculate total buffer size and allocate memory
+    size_t bufferSize = (map->totalKeyCharacterSize + map->totalValueCharacterSize) + (100 * map->totalNodes) + 10;
+    char *jsonResponse = (char *)malloc(bufferSize);
+    
+    // 1. Fix the Garbage Memory Bug: Initialize the string safely!
     jsonResponse[0] = '[';
+    jsonResponse[1] = '\0';
+    
+    // Keep track of our current length to avoid Schlemiel the Painter's Algorithm
+    size_t currentLen = 1;
+
     for (int i = 0; i < size; i++)
     {
         char *key = keyData[i];
         char *value = valueData[i];
-        char insertKey[strlen(key) + sizeof(char) * 2];
-        char insertValue[strlen(value) + sizeof(char) * 2];
-
+        
+        // 2. Fix the Stack Smashing Bug: Adding +3 for quotes AND null terminator
+        char insertKey[strlen(key) + 3];
+        char insertValue[strlen(value) + 3];
         sprintf(insertKey, "\"%s\"", key);
         sprintf(insertValue, "\"%s\"", value);
 
-        // printf("\n %s and %s \n", insertKey, insertValue);
-
-        jsonResponse = strcat(jsonResponse, "{");
-        jsonResponse = strcat(jsonResponse, insertKey);
-        jsonResponse = strcat(jsonResponse, ":");
-        jsonResponse = strcat(jsonResponse, insertValue);
-        jsonResponse = strcat(jsonResponse, "}");
-        if (i != (size - 1))
-        {
-            jsonResponse = strcat(jsonResponse, ",");
-        }
+        // 3. Fix the O(N^2) strcat Bug: Use snprintf with an offset for O(1) appending
+        char *comma = (i != size - 1) ? "," : "";
+        
+        // We append safely at the exact end of the current string without rescanning
+        int added = snprintf(jsonResponse + currentLen, bufferSize - currentLen, "{%s:%s}%s", insertKey, insertValue, comma);
+        currentLen += added;
+        
+        // Bonus Fix: Free the memory allocated by getALLStringMapKeys to stop massive leaks
+        free(key);
+        free(value);
     }
-    jsonResponse = strcat(jsonResponse, "]");
-    // printf("%s ", jsonResponse);
+    
+    // Append the closing bracket safely
+    snprintf(jsonResponse + currentLen, bufferSize - currentLen, "]");
+    
+    // Free the array pointers themselves
+    free(keyData);
+    free(valueData);
+    free(AllData);
+
     return jsonResponse;
 }
 
@@ -355,7 +368,7 @@ void setExecutionTime(HashMap *map, char *key, double executionTime)
 
             if ((pthread_create(&thread_id, NULL, delayed_function, (void *)execution)) == 0)
             {
-                printf("thread staeted \n");
+                printf("thread started \n");
                 pthread_detach(thread_id);
             }
             else
@@ -459,7 +472,7 @@ void handle_string_route(int client_socket, char *id)
 
     insertInMap(&mapForString, finalKey, finalValue);
 
-    char response[sizeof(finalKey) + sizeof(finalValue) + 1024];
+    char response[strlen(finalKey) + strlen(finalValue) + 1024];
     snprintf(response, sizeof(response), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nUser Page for ID: %s and %s", finalKey, finalValue);
     free(finalKey);
     free(finalValue);
@@ -477,43 +490,50 @@ void handle_string_get_route(int client_socket, char *request)
     char response[1024 + strlen(result)];
     snprintf(response, sizeof(response), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n %s", result);
     send(client_socket, response, strlen(response), 0);
+    
+    // Free the dynamically allocated strings to prevent Memory Leaks!
+    free(searchKey);
+    free(result);
 }
 
 void memoryToDiskFileWriting(int client_socket, char *request)
 {
     char *searchKey;
+    // Extract the requested filename from the route (e.g., /backup1 -> backup1)
     searchKey = sliceString(request, 1, strlen(request));
-    if (mkdir(searchKey, 0777) == 0)
+    
+    // Create the filename securely (length of name + ".json" + Null Terminator)
+    char *fileName = (char *)malloc(strlen(searchKey) + 6);
+    sprintf(fileName, "%s.json", searchKey);
+    
+    // Utilize our newly-fixed, lightning-fast JSON exporter!
+    char *jsonString = allStringToJson(&mapForString);
+    
+    // Write everything to a SINGLE file (fixes the Inode exhaustion issue!)
+    FILE *file = fopen(fileName, "w");
+    if (file == NULL)
     {
-        char ***AllData = getALLStringMapKeys(&mapForString);
-        char **keyData = AllData[0];
-        char **valueData = AllData[1];
-        for (int i = 0; i < ((&mapForString)->totalNodes); i++)
-        {
-            char *key = keyData[i];
-            char *value = valueData[i];
-
-            char *fileName = (char *)malloc(strlen(key) + strlen(searchKey) + 1);
-            sprintf(fileName, "%s/%s.txt", searchKey, key);
-            FILE *file = fopen(fileName, "w");
-            if (file == NULL)
-            {
-                printf("ERROR OPENING FILE\n");
-                perror("file not created");
-                return;
-            }
-
-            fprintf(file, "%s", value);
-            fclose(file);
-        }
+        printf("ERROR OPENING FILE\n");
+        perror("file not created");
+        
+        char response[1024];
+        snprintf(response, sizeof(response), "HTTP/1.1 500 Internal Server Error\r\n\r\nFailed to write backup to disk.");
+        send(client_socket, response, strlen(response), 0);
     }
     else
     {
-        printf("FOLDER NOT CREATED");
+        fprintf(file, "%s", jsonString);
+        fclose(file);
+        
+        char response[1024];
+        snprintf(response, sizeof(response), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nSuccessfully backed up database to %s", fileName);
+        send(client_socket, response, strlen(response), 0);
     }
-    char response[1024];
-    snprintf(response, sizeof(response), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nfhghfgh");
-    send(client_socket, response, strlen(response), 0);
+    
+    // Clean up all dynamically allocated memory to stop leaks!
+    free(searchKey);
+    free(fileName);
+    free(jsonString);
 }
 
 void handle_string_delete_route(int client_socket, char *request)
@@ -525,11 +545,14 @@ void handle_string_delete_route(int client_socket, char *request)
     char response[1024];
     snprintf(response, sizeof(response), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n OK");
     send(client_socket, response, strlen(response), 0);
+    
+    // Fix memory leak
+    free(searchKey);
 }
 
 void handle_time_executer_for_string(int client_socket, char *id)
 {
-    const char *value;
+    char *value;
     value = sliceString(id, 1, strlen(id));
     // handling response like /key/&value
     int forward = 0; // for /
@@ -555,6 +578,11 @@ void handle_time_executer_for_string(int client_socket, char *id)
     char response[1024];
     snprintf(response, sizeof(response), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n %s %s", finalKey, finalValue);
     send(client_socket, response, strlen(response), 0);
+    
+    // Fix memory leaks
+    free(value);
+    free(finalKey);
+    free(finalValue);
 }
 
 void handle_not_found(int client_socket, char *id)
@@ -590,6 +618,9 @@ void handle_get_all_data_in_json(int client_socket, char *id)
     snprintf(response, sizeof(response),
              "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n%s", jsonstringData);
     send(client_socket, response, strlen(response), 0);
+    
+    // Free the dynamically allocated JSON string
+    free(jsonstringData);
 }
 
 // Use this function instead of the single read call
@@ -667,7 +698,7 @@ int main(int argc, char const *argv[])
 
     // SOCK_STREAM: This specifies the type of socket. SOCK_STREAM is used for TCP,
     // 0: This specifies the protocol. When set to 0, it automatically selects the appropriate protocol for the given socket type. For SOCK_STREAM, it will choose TCP
-    if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == 0)
+    if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) < 0)
     {
         perror("socket failed");
         exit(EXIT_FAILURE);
@@ -701,7 +732,7 @@ int main(int argc, char const *argv[])
     }
 
     // server_fd: The file descriptor of the socket you want to mark as a listening socket.
-    // 3: The backlog parameter, which specifies the maximum number of pending connections that can be queued up before the server starts rejecting new connections. In this case, up to 3 connections can be queued.
+    // 3: The backlog parameter, which specifies the maximum number of pending connections that can be queued up before the server starts rejecting new connections. In this case, up to 50 connections can be queued.
 
     if (listen(server_fd, 50) < 0)
     {
